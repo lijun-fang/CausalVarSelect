@@ -1,0 +1,479 @@
+library(doParallel)
+library(doRNG)
+library(MASS)
+
+n <- 1000 
+n.bs = 200 
+mm = 200 
+r1 = 0
+r2 = 0
+r3 = 0 
+b1= c(0.7, 0.7, 0.7, rep(0,8)) 
+b2= c(1, 1, 1,rep(0,8)) 
+b3= c(1, -0.7, 0.7,rep(0,8)) 
+q1 = length(b1)
+q2 = length(b2)
+q3 = length(b3)
+theta1 = c(-0.7, 0.7, -0.7,rep(0,8)) 
+theta3 = c(-0.7, -0.7, -0.7,rep(0,8)) 
+qt1 = length(theta1)
+qt3 = length(theta3)
+max.loops = 1000
+tol = 0.001 
+tau = 8    ## tau=16 with PO
+para0 = c(b1,b2,b3,theta1,theta3)
+p_all = length(para0)
+parab0 = c(b1,b2,b3)
+parab0.MIC = c(b1,99999,b2,99999,b3)
+an = 20
+t = c(1,2,3,4)
+xx = t(c(rep(-0.5,5),rep(0.5,5)))
+
+
+G.fun <- function(u,r){
+  if(r > 0){
+    results = log(((1+r*u)<=0)*10^(-3)+(1+r*u>0)*(1+r*u))/r
+  } else results = u
+  return(results)
+}
+
+G.inv <- function(u,r){
+  if (r > 0) {
+    results = (exp(u*r)-1)/r
+  } else results = u
+  return(results)
+}
+
+CESP.x.fun <- function(t,xx){
+  result = exp(-G.fun(0.2*t*exp(cbind(1,xx)%*%b2), r2)) - exp(-G.fun(0.2*t*exp(cbind(0,xx)%*%b2), r2))
+  return(result)
+}
+
+###########################################
+
+nn = 10^5
+VarCovM_1 <- matrix(0,(q1-1),(q1-1))    
+for (i in 1:(q1-1))for (j in i:(q1-1)) VarCovM_1[i,j] <- VarCovM_1[j,i] <- 0.5^(j-i)   
+x_1 <- mvrnorm(nn,rep(0,(q1-1)),VarCovM_1)
+p2 =  1/(1+exp(cbind(1,x_1)%*%theta1)+exp(cbind(1,x_1)%*%theta3))
+
+CESP.true = c()
+for(j in 1: length(t)){
+  CESP.true[j] = mean(p2*CESP.x.fun(t[j],x_1))/mean(p2)
+}
+
+CESP.x.true = c()
+for(j in 1: length(t)){
+  CESP.x.true[j] = CESP.x.fun(t[j],xx)
+}
+
+fun_EM_MLE <- function(b1.ini,b2.ini,b3.ini,theta1.ini,theta3.ini,n,Y,delta,D,Z,x){
+  ########## ordered data
+  diff.xi=100
+  loops=0
+  YO = sort(Y)
+  deltaO = delta[order(Y)]
+  DO = D[order(Y)]
+  ZO = Z[order(Y)]
+  xO = x[order(Y),]
+  XO = cbind(1,xO)
+  XDO = cbind(DO,xO)
+  qn = length(YO)
+  Ind1.Y = matrix(rep(YO,each =n),n,qn) <= matrix(rep(YO,qn),n,qn) 
+  Ind2.Y = matrix(rep(YO,each =n),n,qn) >= matrix(rep(YO,qn),n,qn)
+  XX1O = cbind(1,xO)
+  DO_0_ZO_1 = (DO == 0) & (ZO == 1)
+  DO_1_ZO_0 = (DO == 1) & (ZO == 0)
+  DO_1_ZO_1 = (DO == 1) & (ZO == 1)
+  DO_0_ZO_0 = (DO == 0) & (ZO == 0)
+  ######### initial values #################
+  lambda.ini = rep(1/qn,qn)   
+  b1.hat = b1.ini
+  b2.hat = b2.ini
+  b3.hat = b3.ini
+  lambda.hat = lambda.ini
+  theta1.hat = theta1.ini
+  theta3.hat = theta3.ini
+  ############ judge starts ##############
+  while(diff.xi  >= tol && loops < max.loops){   
+    VV1 = rowSums(matrix(rep(lambda.hat, each=n), n, qn)*(matrix(rep(exp(XO%*%b1.hat),qn),n,qn))*Ind1.Y) 
+    VV2 = rowSums(matrix(rep(lambda.hat, each=n), n, qn)*(matrix(rep(exp(XDO%*%b2.hat),qn),n,qn))*Ind1.Y) 
+    VV3 = rowSums(matrix(rep(lambda.hat, each=n), n, qn)*(matrix(rep(exp(XO%*%b3.hat),qn),n,qn))*Ind1.Y) 
+    
+    if(r1>0){
+      E.mu1 = (1-deltaO)*(1+r1*VV1)^(-1) + deltaO*((r1+1)*(1+r1*VV1)^(-1))
+      f1 = (deltaO == 1)*(lambda.hat*exp(XO%*%b1.hat)*((r1*VV1+1)^(-r1^(-1)-1))) + (deltaO == 0)*exp(-G.fun(VV1,r1))
+    } else {
+      E.mu1 = 1
+      f1 = (deltaO == 1)*(lambda.hat*exp(XO%*%b1.hat)*exp(-VV1)) + (deltaO == 0)*exp(-VV1)
+    }
+    if(r2>0){
+      E.mu2 = (1-deltaO)*(1+r2*VV2)^(-1) + deltaO*((r2+1)*(1+r2*VV2)^(-1))
+      f2 = (deltaO == 1)*(lambda.hat*exp(XDO%*%b2.hat)*((r2*VV2+1)^(-r2^(-1)-1))) + (deltaO == 0)*exp(-G.fun(VV2,r2))
+    } else {
+      E.mu2 = 1
+      f2 = (deltaO == 1)*(lambda.hat*exp(XDO%*%b2.hat)*exp(-VV2)) + (deltaO == 0)*exp(-VV2)
+    }
+    if(r3>0){
+      E.mu3 = (1-deltaO)*(1+r3*VV3)^(-1) + deltaO*((r3+1)*(1+r3*VV3)^(-1))
+      f3= (deltaO == 1)*(lambda.hat*exp(XO%*%b3.hat)*((r3*VV3+1)^(-r3^(-1)-1))) + (deltaO == 0)*exp(-G.fun(VV3,r3))
+    } else {
+      E.mu3 = 1
+      f3 = (deltaO == 1)*(lambda.hat*exp(XO%*%b3.hat)*exp(-VV3)) + (deltaO == 0)*exp(-VV3)
+    }
+    
+    p1 =  exp(XX1O%*%theta1.hat)/(1+exp(XX1O%*%theta1.hat)+exp(XX1O%*%theta3.hat))
+    p3 =  exp(XX1O%*%theta3.hat)/(1+exp(XX1O%*%theta1.hat)+exp(XX1O%*%theta3.hat))
+    p2 = 1- p1 - p3
+    
+    e1 = 1*DO_1_ZO_0 + ((f1 * p1) / (f1 * p1 + f2 * p2)) * DO_1_ZO_1
+    e2 = ((f2 * p2) / (f1 * p1 + f2 * p2)) * DO_1_ZO_1 + (f2 * p2) / (f3 * p3 + f2 * p2) * DO_0_ZO_0
+    e3 = 1*DO_0_ZO_1 + (f3 * p3) / (f3 * p3 + f2 * p2) * DO_0_ZO_0
+    
+    ########## estimate of lambda
+    demom =  rowSums((matrix(rep((exp(XO%*%b1.hat)*E.mu1*e1+exp(XDO%*%b2.hat)*E.mu2*e2+exp(XO%*%b3.hat)*E.mu3*e3),each=qn),n,qn))*Ind2.Y)
+    lambda.est = deltaO / demom
+    
+    ################# Newton Raphson for nu
+    U.1 = rep(0,q1)
+    II.1 = matrix(0,q1,q1)
+    U.2 = rep(0,q2)
+    II.2 = matrix(0,q2,q2)
+    U.3 = rep(0,q3)
+    II.3= matrix(0,q3,q3)
+    
+    for (i in 1:n){
+      demom_be = sum((exp(XO%*%as.matrix(b1.hat))*E.mu1*e1+exp(XDO%*%as.matrix(b2.hat))*E.mu2*e2+exp(XO%*%as.matrix(b3.hat))*E.mu3*e3)*Ind2.Y[i,])   
+      
+      mole1 = colSums(matrix(rep(exp(XO%*%as.matrix(b1.hat))*E.mu1*e1,q1),n,q1)*XO*matrix(rep(Ind2.Y[i,],q1),n,q1)) 
+      ini_be1 = deltaO[i]*(XO[i,] * e1[i] - (mole1/demom_be))  
+      U.1 = U.1 + ini_be1
+      I.1 = deltaO[i]*(mole1%*%t(mole1) - (t(matrix(rep(exp(XO%*%as.matrix(b1.hat))*E.mu1*e1,q1),n,q1)*XO*matrix(rep(Ind2.Y[i,],q1),n,q1))%*%(XO*matrix(rep(Ind2.Y[i,],q1),n,q1))*demom_be))/(demom_be^2)
+      II.1 = II.1+ I.1
+      
+      mole2 = colSums(matrix(rep(exp(XDO%*%as.matrix(b2.hat))*E.mu2*e2,q2),n,q2)*XDO*matrix(rep(Ind2.Y[i,],q2),n,q2))  
+      ini_be2 = deltaO[i]*(XDO[i,] * e2[i] - (mole2/demom_be))
+      U.2 = U.2 + ini_be2
+      I.2 = deltaO[i]*(mole2%*%t(mole2) - (t(matrix(rep(exp(XDO%*%as.matrix(b2.hat))*E.mu2*e2,q2),n,q2)*XDO*matrix(rep(Ind2.Y[i,],q2),n,q2))%*%(XDO*matrix(rep(Ind2.Y[i,],q2),n,q2))*demom_be))/(demom_be^2)
+      II.2 = II.2+ I.2
+      
+      mole3 = colSums(matrix(rep(exp(XO%*%as.matrix(b3.hat))*E.mu3*e3,q3),n,q3)*XO*matrix(rep(Ind2.Y[i,],q3),n,q3)) 
+      ini_be3 = deltaO[i]*(XO[i,] * e3[i] - (mole3/demom_be))
+      U.3 = U.3 + ini_be3
+      I.3 = deltaO[i]*(mole3%*%t(mole3) - (t(matrix(rep(exp(XO%*%as.matrix(b3.hat))*E.mu3*e3,q3),n,q3)*XO*matrix(rep(Ind2.Y[i,],q3),n,q3))%*%(XO*matrix(rep(Ind2.Y[i,],q3),n,q3))*demom_be))/(demom_be^2)
+      II.3 = II.3+ I.3
+    }
+    
+    b1.est = b1.hat - solve(II.1)%*%U.1
+    if(any(is.na(b1.est)))  b1.est = runif(q1,-0.5,0.5)
+    
+    b2.est = b2.hat - solve(II.2)%*%U.2
+    if(any(is.na(b2.est)))  b2.est = runif(q2,-0.5,0.5)
+    
+    b3.est = b3.hat - solve(II.3)%*%U.3
+    if(any(is.na(b3.est)))  b3.est = runif(q3,-0.5,0.5)
+    
+    #################Newton Raphson for theta
+    U.1_theta1 = t(e1 - exp(XX1O%*%theta1.hat)/(1+exp(XX1O%*%theta1.hat)+exp(XX1O%*%theta3.hat)))%*%XX1O
+    Inf.1 = -t(matrix(rep(exp(XX1O%*%theta1.hat)*(1+exp(XX1O%*%theta3.hat))*
+                            (1+exp(XX1O%*%theta1.hat)+exp(XX1O%*%theta3.hat))^(-2),qt1),n,qt1)*XX1O)%*%XX1O
+    theta1.est  = theta1.hat - solve(Inf.1)%*%t(U.1_theta1)
+    if(any(is.na(theta1.est)))   theta1.est = runif(length(theta1),-0.5,0.5)
+    
+    U.3_theta3 = t(e3 - exp(XX1O%*%theta3.hat)/(1+exp(XX1O%*%theta1.hat)+exp(XX1O%*%theta3.hat)))%*%XX1O
+    Inf.3 = -t(matrix(rep(exp(XX1O%*%theta3.hat)*(1+exp(XX1O%*%theta1.hat))*
+                            (1+exp(XX1O%*%theta1.hat)+exp(XX1O%*%theta3.hat))^(-2),qt3),n,qt3)*XX1O)%*%XX1O
+    theta3.est =  theta3.hat - solve(Inf.3)%*%t(U.3_theta3)
+    if(any(is.na(theta3.est)))  theta3.est = runif(length(theta3),-0.5,0.5)
+    
+    ###################################################################
+    diff.xi = sum(abs(lambda.est-lambda.hat), abs(b1.est-b1.hat),abs(b2.est-b2.hat),abs(b3.est-b3.hat),
+                  abs(theta1.est-theta1.hat),abs(theta3.est-theta3.hat))
+    lambda.hat = lambda.est
+    b1.hat = b1.est
+    b2.hat = b2.est
+    b3.hat = b3.est
+    theta1.hat = theta1.est
+    theta3.hat = theta3.est
+    para.hat = c(b1.hat,b2.hat,b3.hat,theta1.hat,theta3.hat)
+    loops = loops+1
+  }
+  return(list(b1.hat=b1.hat,b2.hat=b2.hat,b3.hat=b3.hat,theta1.hat=theta1.hat,theta3.hat=theta3.hat,para.hat=para.hat,lambda.hat=lambda.hat,loops=loops))
+}
+
+
+fun_EM_MIC <- function(b1_ini,b2_ini,b3_ini,theta1_ini,theta3_ini,lambda_ini,n,n0,Y,delta,D,Z,x,t,xx){
+ ########## ordered data
+  diff.xi=100
+  loops=0
+  YO = sort(Y)
+  deltaO = delta[order(Y)]
+  DO = D[order(Y)]
+  ZO = Z[order(Y)]
+  xO = x[order(Y),]
+  XO = cbind(1,xO)
+  XDO = cbind(DO,xO)
+  qn = length(YO)
+  Ind1.Y = matrix(rep(YO,each =n),n,qn) <= matrix(rep(YO,qn),n,qn)   
+  Ind2.Y = matrix(rep(YO,each =n),n,qn) >= matrix(rep(YO,qn),n,qn)
+  XX1O = cbind(1,xO) 
+  
+  DO_0_ZO_1 = (DO == 0) & (ZO == 1)
+  DO_1_ZO_0 = (DO == 1) & (ZO == 0)
+  DO_1_ZO_1 = (DO == 1) & (ZO == 1)
+  DO_0_ZO_0 = (DO == 0) & (ZO == 0)
+  
+  ######### initial values #################
+  b1.hat = b1_ini
+  b2.hat = b2_ini
+  b3.hat = b3_ini
+  theta1.hat = theta1_ini
+  theta3.hat = theta3_ini
+  lambda.hat = lambda_ini
+  parab.hat = c(b1_ini,b2_ini,b3_ini)
+  theta.hat = c(theta1_ini,theta3_ini)
+  
+  fun1 <- function(tem.al){
+    value = t(parab.hat - tem.al*(exp(2*an*tem.al^2)-1)*(exp(2*an*tem.al^2)+1)^(-1))%*%
+      (parab.hat - tem.al*(exp(2*an*tem.al^2)-1)*(exp(2*an*tem.al^2)+1)^(-1))
+    return(value)
+  }
+  albe.hat = optim(par=parab.hat, fn=fun1, method = "BFGS", control = list(trace=F))$par
+  
+  
+  fun2 <- function(tem.al){
+    value = t(theta.hat - tem.al*(exp(2*an*tem.al^2)-1)*(exp(2*an*tem.al^2)+1)^(-1))%*%
+      (theta.hat - tem.al*(exp(2*an*tem.al^2)-1)*(exp(2*an*tem.al^2)+1)^(-1))
+    return(value)
+  }
+  althe.hat = optim(par=theta.hat, fn=fun2, method = "BFGS", control = list(trace=F))$par
+
+  
+  while(diff.xi  >= tol && loops < max.loops){
+    ###### E step ######
+    VV1 = rowSums(matrix(rep(lambda.hat, each=n), n, qn)*(matrix(rep(exp(XO%*%b1.hat),qn),n,qn))*Ind1.Y) 
+    VV2 = rowSums(matrix(rep(lambda.hat, each=n), n, qn)*(matrix(rep(exp(XDO%*%b2.hat),qn),n,qn))*Ind1.Y) 
+    VV3 = rowSums(matrix(rep(lambda.hat, each=n), n, qn)*(matrix(rep(exp(XO%*%b3.hat),qn),n,qn))*Ind1.Y) 
+    
+    if(r1>0){
+      E.mu1 = (1-deltaO)*(1+r1*VV1)^(-1) + deltaO*((r1+1)*(1+r1*VV1)^(-1))
+      f1 = (deltaO == 1)*(lambda.hat*exp(XO%*%b1.hat)*((r1*VV1+1)^(-r1^(-1)-1))) + (deltaO == 0)*exp(-G.fun(VV1,r1))
+    } else {
+      E.mu1 = 1
+      f1 = (deltaO == 1)*(lambda.hat*exp(XO%*%b1.hat)*exp(-VV1)) + (deltaO == 0)*exp(-VV1)
+    }
+    if(r2>0){
+      E.mu2 = (1-deltaO)*(1+r2*VV2)^(-1) + deltaO*((r2+1)*(1+r2*VV2)^(-1))
+      f2 = (deltaO == 1)*(lambda.hat*exp(XDO%*%b2.hat)*((r2*VV2+1)^(-r2^(-1)-1))) + (deltaO == 0)*exp(-G.fun(VV2,r2))
+    } else {
+      E.mu2 = 1
+      f2 = (deltaO == 1)*(lambda.hat*exp(XDO%*%b2.hat)*exp(-VV2)) + (deltaO == 0)*exp(-VV2)
+    }
+    if(r3>0){
+      E.mu3 = (1-deltaO)*(1+r3*VV3)^(-1) + deltaO*((r3+1)*(1+r3*VV3)^(-1))
+      f3= (deltaO == 1)*(lambda.hat*exp(XO%*%b3.hat)*((r3*VV3+1)^(-r3^(-1)-1))) + (deltaO == 0)*exp(-G.fun(VV3,r3))
+    } else {
+      E.mu3 = 1
+      f3 = (deltaO == 1)*(lambda.hat*exp(XO%*%b3.hat)*exp(-VV3)) + (deltaO == 0)*exp(-VV3)
+    }
+    
+    p1 =  exp(XX1O%*%theta1.hat)/(1+exp(XX1O%*%theta1.hat)+exp(XX1O%*%theta3.hat))
+    p3 =  exp(XX1O%*%theta3.hat)/(1+exp(XX1O%*%theta1.hat)+exp(XX1O%*%theta3.hat))
+    p2 = 1- p1 - p3
+    
+    e1 = 1*DO_1_ZO_0 + ((f1 * p1) / (f1 * p1 + f2 * p2)) * DO_1_ZO_1
+    e2 = ((f2 * p2) / (f1 * p1 + f2 * p2)) * DO_1_ZO_1 + (f2 * p2) / (f3 * p3 + f2 * p2) * DO_0_ZO_0
+    e3 = 1*DO_0_ZO_1 + (f3 * p3) / (f3 * p3 + f2 * p2) * DO_0_ZO_0
+    
+    ######## M-step
+    demom = rowSums((matrix(rep((exp(XO%*%b1.hat)*E.mu1*e1+exp(XDO%*%b2.hat)*E.mu2*e2+exp(XO%*%b3.hat)*E.mu3*e3),each=qn),n,qn))*Ind2.Y)
+    lambda.est = deltaO / demom
+    
+    fun_beta <- function(tem.al){
+      tem.bb = tem.al*(exp(2*an*tem.al^2)-1)*(exp(2*an*tem.al^2)+1)^(-1)
+      tem.bb1 = tem.bb[1:q1]
+      tem.bb2 = tem.bb[(q1+1):(q1+q2)]
+      tem.bb3 = tem.bb[(q1+q2+1):(q1+q2+q3)]
+      
+      value = -sum(deltaO*(((XO%*%tem.bb1)*e1 + (XDO%*%tem.bb2)*e2 + (XO%*%tem.bb3)*e3) - log(rowSums((matrix(rep((exp(XO%*%tem.bb1)*E.mu1*e1+exp(XDO%*%tem.bb2)*E.mu2*e2+exp(XO%*%tem.bb3)*E.mu3*e3),each=qn),n,qn))*Ind2.Y))))+log(n0)*sum((exp(2*an*tem.al^2)-1)*(exp(2*an*tem.al^2)+1)^(-1))
+      return(value)
+    }
+    albe.est = optim(par=albe.hat, fn=fun_beta, method = "BFGS", control = list(maxit=1, trace=F))$par
+    
+    b.est = round((albe.est*(exp(2*an*albe.est^2)-1)*(exp(2*an*albe.est^2)+1)^(-1)), digits = 10)
+    b1.est = b.est[1:q1]
+    b2.est = b.est[(q1+1):(q1+q2)]
+    b3.est = b.est[(q1+q2+1):(q1+q2+q3)]
+    
+    if(any(is.nan(b1.est))) b1.est = b1_ini
+    if(any(is.nan(b2.est))) b2.est = b2_ini
+    if(any(is.nan(b3.est))) b3.est = b3_ini
+    
+    fun_theta <- function(tem.al){
+      tem.tt = tem.al*(exp(2*an*tem.al^2)-1)*(exp(2*an*tem.al^2)+1)^(-1)
+      tem.tt1 = tem.tt[1:qt1]
+      tem.tt3 = tem.tt[(qt1+1):(qt1+qt3)]
+      pi1 = exp(XO%*%tem.tt1)/(1+exp(XO%*%tem.tt1)+exp(XO%*%tem.tt3))
+      pi2 = 1/(1+exp(XO%*%tem.tt1)+exp(XO%*%tem.tt3))
+      pi3 = exp(XO%*%tem.tt3)/(1+exp(XO%*%tem.tt1)+exp(XO%*%tem.tt3))
+      value = -sum(e1*log(pi1) + e2*log(pi2) + e3*log(pi3))+log(n0)*sum((exp(2*an*tem.al^2)-1)*(exp(2*an*tem.al^2)+1)^(-1))
+      return(value)
+    }
+    
+    althe.est = optim(par=althe.hat, fn=fun_theta, method = "BFGS", control = list(maxit=1, trace=F))$par
+    theta.est = round((althe.est*(exp(2*an*althe.est^2)-1)*(exp(2*an*althe.est^2)+1)^(-1)), digits = 10)
+    theta1.est = theta.est[1:qt1]
+    theta3.est = theta.est[(qt1+1):(qt1+qt3)]
+    if(any(is.na(theta1.est)))   theta1.est = theta1_ini
+    if(any(is.na(theta3.est)))  theta3.est = theta3_ini
+    
+    ###################################################################
+    diff.xi = sum(abs(lambda.est-lambda.hat), abs(b1.est-b1.hat),abs(b2.est-b2.hat),abs(b3.est-b3.hat),abs(theta1.est-theta1.hat),abs(theta3.est-theta3.hat))
+    
+    lambda.hat = lambda.est
+    theta1.hat = theta1.est
+    theta3.hat = theta3.est
+    b1.hat = b1.est
+    b2.hat = b2.est
+    b3.hat = b3.est
+    albe.hat = albe.est
+    althe.hat = althe.est
+    para.hat = c(b1.hat,b2.hat,b3.hat,theta1.hat,theta3.hat)
+    loops = loops+1
+  }
+  
+  b2.hat[abs(b2.hat)<=10^(-3)] = 0
+  theta1.hat[abs(theta1.hat)<=10^(-3)] = 0
+  theta3.hat[abs(theta3.hat)<=10^(-3)] = 0
+  
+  CESP.x.hat = CESP.hat = c()
+  for(j in 1:length(t)){
+    Lam.t = sum(lambda.hat*(YO <=t[j]))  # 1 by 1
+    CESP.x.hat[j] = exp(-G.fun(Lam.t*exp(sum(b2.hat*c(1,xx))), r2)) - exp(-G.fun(Lam.t*exp(sum(b2.hat*c(0,xx))), r2)) # 1 by 1
+    p2.c =  1/(1+exp(XX1O%*%theta1.hat)+exp(XX1O%*%theta3.hat))  # n by 1
+    CESP.XX = exp(-G.fun(Lam.t*exp(cbind(1,xO)%*%b2.hat), r2)) - exp(-G.fun(Lam.t*exp(cbind(0,xO)%*%b2.hat), r2))  # n by 1
+    CESP.hat[j] = mean(p2.c*CESP.XX)/mean(p2.c)  # 1 by 1
+  }
+  return(list(para.hat=para.hat,CESP.x.hat=CESP.x.hat,CESP.hat=CESP.hat,loops=loops))
+}
+
+n.cores = 10
+ccl = makeCluster(n.cores)
+registerDoParallel(ccl)
+
+xxx <- foreach(m = 1:mm, .packages = c("MASS"),.errorhandling = "remove")%dopar%{
+  loops = 0
+  diff.xi = 100
+  VarCovM <- matrix(0,(q1-1),(q1-1))    
+  for (i in 1:(q1-1))for (j in i:(q1-1)) VarCovM[i,j] <- VarCovM[j,i] <- 0.5^(j-i)   
+  x <- mvrnorm(n,rep(0,(q1-1)),VarCovM)
+  X = cbind(1,x)
+  XX1 = cbind(1,x)
+  PU1 = exp(XX1%*%theta1)/(1+exp(XX1%*%theta1)+exp(XX1%*%theta3))
+  PU3 = exp(XX1%*%theta3)/(1+exp(XX1%*%theta1)+exp(XX1%*%theta3))
+  PU2 = 1 - PU1 - PU3
+  PU <- cbind(PU1, PU2, PU3)
+  uu = runif(n,0,1)
+  U=(uu<=PU1)*1+((uu<=(PU1+PU2))&(uu>PU1))*2+(uu>(PU1+PU2))*3
+  Z= rbinom(n,1,0.5)  #### treatment assignment
+  D = (U==2)*Z + (U==1)*1 + (U==3)*0
+  XD = cbind(D,x)
+  v1 <- runif(n, 0, 1)
+  v2 <- runif(n, 0, 1)
+  v3 <- runif(n, 0, 1)
+  T1 = (5*G.inv(-log(v1),r1))*((exp(as.matrix(X)%*%b1))^(-1))
+  T2 = (5*G.inv(-log(v2),r2))*((exp(as.matrix(XD)%*%b2))^(-1))
+  T3 = (5*G.inv(-log(v3),r3))*((exp(as.matrix(X)%*%b3))^(-1))
+  T = T1*(U==1) +T2*(U==2) +T3*(U==3)
+  C = runif(n,0,tau)
+  Y = pmin(T,C)   
+  delta = 1*(T <= C)
+  n0 = sum(delta)
+  
+  b1.ini = rep(0,q1)  
+  b2.ini = rep(0,q2)
+  b3.ini = rep(0,q3)
+  theta1.ini = rep(0,qt1) 
+  theta3.ini = rep(0,qt3)
+  
+  re_MLE = fun_EM_MLE(b1.ini,b2.ini,b3.ini,theta1.ini,theta3.ini,n,Y,delta,D,Z,x)
+  b1.est = re_MLE$b1.hat
+  b2.est = re_MLE$b2.hat
+  b3.est = re_MLE$b3.hat
+  theta1.est = re_MLE$theta1.hat
+  theta3.est = re_MLE$theta3.hat
+  para.est = re_MLE$para.hat
+  lam.est = re_MLE$lambda.hat
+  loops = re_MLE$loops
+  
+  re_MIC = fun_EM_MIC(b1.est,b2.est,b3.est,theta1.est,theta3.est,lam.est,n,n0,Y,delta,D,Z,x,t,xx)
+  CESP.x.MIC = re_MIC$CESP.x.hat
+  CESP.MIC = re_MIC$CESP.hat
+  
+  CESP.x.MIC.boot = matrix(1,n.bs,length(t))
+  CESP.MIC.boot = matrix(1,n.bs,length(t))
+
+  for( bs in 1:n.bs){
+    boot_indices <- sample(1:n, n, replace = TRUE)
+    Y_boot <- Y[boot_indices]
+    delta_boot <- delta[boot_indices]
+    D_boot <- D[boot_indices]
+    Z_boot <- Z[boot_indices]
+    x_boot <- x[boot_indices, , drop = FALSE]
+    n0_boot = sum(delta_boot)
+    
+    re_boot = fun_EM_MLE(b1.est,b2.est,b3.est,theta1.est,theta3.est,n,Y_boot,delta_boot,D_boot,Z_boot,x_boot)
+    b1.boot = re_boot$b1.hat
+    b2.boot = re_boot$b2.hat
+    b3.boot = re_boot$b3.hat
+    theta1.boot = re_boot$theta1.hat
+    theta3.boot = re_boot$theta3.hat
+    lam.boot = re_boot$lambda.hat
+    re_MIC_boot <- fun_EM_MIC(b1.boot, b2.boot, b3.boot, theta1.boot, theta3.boot, lam.boot,
+                              n, n0_boot, Y_boot, delta_boot, D_boot, Z_boot, x_boot,t,xx)
+    CESP.x.MIC.boot[bs,] = re_MIC_boot$CESP.x.hat
+    CESP.MIC.boot[bs,] = re_MIC_boot$CESP.hat
+  }
+  
+  sse.CESP.x.MIC = apply(CESP.x.MIC.boot,2,sd)
+  cp.CESP.x.MIC = (CESP.x.MIC-1.96*sse.CESP.x.MIC < CESP.x.true)*(CESP.x.true< CESP.x.MIC +1.96*sse.CESP.x.MIC)
+  
+  sse.CESP.MIC = apply(CESP.MIC.boot,2,sd)
+  cp.CESP.MIC = (CESP.MIC-1.96*sse.CESP.MIC < CESP.true)*(CESP.true< CESP.MIC +1.96*sse.CESP.MIC)
+  
+  res = list(CESP.x.MIC=CESP.x.MIC,sse.CESP.x.MIC=sse.CESP.x.MIC,cp.CESP.x.MIC=cp.CESP.x.MIC,CESP.MIC=CESP.MIC,sse.CESP.MIC=sse.CESP.MIC,cp.CESP.MIC=cp.CESP.MIC)
+  return(res)
+}
+stopCluster(ccl)
+
+library(rlist)
+
+CESP.x.MIC = matrix(unlist(list.select(xxx,CESP.x.MIC)), ncol = length(xxx))
+sse.CESP.x.MIC = matrix(unlist(list.select(xxx,sse.CESP.x.MIC)), ncol = length(xxx))
+cp.CESP.x.MIC = matrix(unlist(list.select(xxx,cp.CESP.x.MIC)), ncol = length(xxx))
+
+CESP.MIC = matrix(unlist(list.select(xxx,CESP.MIC)), ncol = length(xxx))
+sse.CESP.MIC = matrix(unlist(list.select(xxx,sse.CESP.MIC)), ncol = length(xxx))
+cp.CESP.MIC = matrix(unlist(list.select(xxx,cp.CESP.MIC)), ncol = length(xxx))
+
+CESP.x.bias=apply(CESP.x.MIC, 1, mean) - CESP.x.true
+sd.CESP.x = apply(CESP.x.MIC, 1, sd)
+see.CESP.x = apply(na.omit(sse.CESP.x.MIC),1,mean)
+cp.CESP.x = apply(na.omit(cp.CESP.x.MIC),1,mean)
+
+CESP.bias=apply(CESP.MIC, 1, mean) - CESP.true
+sd.CESP = apply(CESP.MIC, 1, sd)
+see.CESP = apply(na.omit(sse.CESP.MIC),1,mean)
+cp.CESP = apply(na.omit(cp.CESP.MIC),1,mean)
+
+print(c('CESP.x.true=',CESP.x.true))
+print(c('CESP.x.bias=',CESP.x.bias))
+print(c("sd.CESP.x=", sd.CESP.x))
+print(c("see.CESP.x=", see.CESP.x))
+print(c("cp.CESP.x =", cp.CESP.x ))
+
+print(c('CESP.true=',CESP.true))
+print(c("CESP.bias   =", CESP.bias ))
+print(c("sd.CESP=", sd.CESP))
+print(c("see.CESP=", see.CESP))
+print(c("cp.CESP =", cp.CESP ))
